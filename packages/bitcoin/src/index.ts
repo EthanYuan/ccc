@@ -1,7 +1,9 @@
 import { ccc } from "@ckb-ccc/core";
+import { Transaction } from "@scure/btc-signer";
 
 export type Reference = { outPoint: ccc.OutPointLike; blockHash: ccc.Hex };
 export type Payment = { vout: number; recipient?: ccc.ScriptLike };
+export type Output = { script: ccc.Hex; amount: bigint };
 const marker = "0x6a2442544343";
 function requireThat(ok: unknown, reason: string): asserts ok {
   if (!ok) throw Error(reason);
@@ -38,4 +40,48 @@ export function commitment(ref: Reference, payment?: Payment): ccc.Hex {
 }
 export function commitmentScript(ref: Reference, payment?: Payment): ccc.Hex {
   return ccc.hexFrom(ccc.bytesConcat(marker, commitment(ref, payment)));
+}
+const options = { allowUnknownOutputs: true, allowUnknownInputs: true };
+export function parseBitcoin(raw: ccc.Hex) {
+  const tx = Transaction.fromRaw(ccc.bytesFrom(raw), {
+    ...options,
+    // Mined transactions may use arbitrary int32 versions. PSBT policy stays strict.
+    allowUnknownVersion: true,
+    disableScriptCheck: true,
+  });
+  const stripped = tx.toBytes(true, false);
+  requireThat(
+    tx.inputsLength && tx.outputsLength && stripped.length !== 64,
+    "invalid Bitcoin transaction",
+  );
+  const outputs: Output[] = Array.from({ length: tx.outputsLength }, (_, i) => {
+    const out = tx.getOutput(i);
+    requireThat(out.script && out.amount !== undefined, "missing output");
+    return { script: ccc.hexFrom(out.script), amount: out.amount };
+  });
+  const inputs = Array.from({ length: tx.inputsLength }, (_, i) => {
+    const input = tx.getInput(i);
+    requireThat(input.txid && input.index !== undefined, "missing outpoint");
+    return {
+      txid: ccc.hexFrom(input.txid).slice(2),
+      vout: input.index,
+      witness: input.finalScriptWitness ?? [],
+    };
+  });
+  return { txid: tx.id, stripped: ccc.hexFrom(stripped), inputs, outputs };
+}
+export type Parsed = ReturnType<typeof parseBitcoin>;
+export function checkCommitment(tx: Parsed, ref: Reference, payment?: Payment) {
+  const marked = tx.outputs.filter((o) => o.script.startsWith(marker));
+  requireThat(
+    !payment ||
+      (marked.length === 1 &&
+        tx.outputs[payment.vout] &&
+        !tx.outputs[payment.vout]!.script.startsWith(marker)),
+    "ambiguous payment",
+  );
+  requireThat(
+    marked.some((o) => o.script === commitmentScript(ref, payment)),
+    "commitment mismatch",
+  );
 }

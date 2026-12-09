@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { ccc } from "@ckb-ccc/core";
 import {
   commitment,
+  parseBitcoin,
+  checkCommitment,
 } from "../dist/index.js";
 const fixture = JSON.parse(
   readFileSync("./test/vectors/cell-commitment-v0.json"),
@@ -19,6 +21,7 @@ const purpose = {
   vout: 1,
   recipient: ccc.Script.fromBytes(h(c.recipient_script_molecule_hex)),
 };
+const tx = parseBitcoin(h(a.signed_tx_hex));
 test("section 5 all three digests match Rust and bind the creation header", () => {
   for (const [i, p] of [undefined, { vout: 1 }, purpose].entries()) {
     const expected = h(fixture.cases[i].commit_hex);
@@ -30,4 +33,21 @@ test("section 5 all three digests match Rust and bind the creation header", () =
   }
   assert.throws(() => commitment(cell, { vout: -1 }));
   assert.throws(() => commitment({ ...cell, blockHash: "0x03" }));
+});
+test("section 4 txid, witness stripping and commitment matching", () => {
+  assert.equal(tx.txid, a.txid_display_hex);
+  assert.equal(tx.stripped, h(a.stripped_tx_hex));
+  assert.throws(() => parseBitcoin("0x" + "00".repeat(64)));
+  checkCommitment(tx, cell, purpose);
+  assert.throws(() => checkCommitment(tx, cell, { vout: 0 }));
+  assert.throws(() =>
+    checkCommitment(
+      {
+        ...tx,
+        outputs: [...tx.outputs, { script: "0x6a2442544343", amount: 0n }],
+      },
+      cell,
+      purpose,
+    ),
+  );
 });
