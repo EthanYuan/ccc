@@ -5,7 +5,9 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 export type Reference = { outPoint: ccc.OutPointLike; blockHash: ccc.Hex };
 export type Payment = { vout: number; recipient?: ccc.ScriptLike };
 export type Output = { script: ccc.Hex; amount: bigint };
+export type Funding = { previousTx: ccc.Hex; vout: number; sequence?: number };
 const marker = "0x6a2442544343";
+const max = 2100000000000000n;
 function requireThat(ok: unknown, reason: string): asserts ok {
   if (!ok) throw Error(reason);
 }
@@ -128,4 +130,66 @@ export function checkPayer(
     "invalid SIGHASH_ALL",
   );
   return { pubkey: ccc.hexFrom(key), signature: ccc.hexFrom(sig) };
+}
+/** The wallet chooses spendable inputs. Output order and exact fee are part of the request. */
+export function buildPsbt(
+  ref: Reference,
+  payment: Payment | undefined,
+  inputs: Funding[],
+  outputs: Output[],
+  fee: bigint,
+): ccc.Hex {
+  const tx = new Transaction({ ...options, version: 2 });
+  requireThat(inputs.length > 0 && fee >= 0n, "missing funds");
+  const seen = new Set<string>();
+  let total = 0n;
+  for (const i of inputs) {
+    const prev = parseBitcoin(i.previousTx),
+      out = prev.outputs[index(i.vout)];
+    const id = prev.txid + ":" + i.vout;
+    requireThat(out && !seen.has(id), "missing or duplicate funding output");
+    seen.add(id);
+    total += out.amount;
+    requireThat(total <= max, "funding exceeds Bitcoin supply");
+    const script = ccc.bytesFrom(out.script),
+      witness =
+        script.length >= 4 &&
+        script.length <= 42 &&
+        script[1] === script.length - 2 &&
+        (script[0] === 0 || (script[0]! >= 81 && script[0]! <= 96));
+    tx.addInput({
+      txid: prev.txid,
+      index: i.vout,
+      sequence: index(i.sequence ?? 0xfffffffd),
+      nonWitnessUtxo: ccc.bytesFrom(i.previousTx),
+      ...(witness ? { witnessUtxo: { amount: out.amount, script } } : {}),
+    });
+  }
+  if (payment)
+    requireThat(outputs[index(payment.vout)], "missing payment output");
+  for (const out of outputs) {
+    requireThat(
+      out.amount >= 0n &&
+        (!payment || !ccc.hexFrom(out.script).startsWith(marker)),
+      "invalid or marked payment output",
+    );
+    total -= out.amount;
+    tx.addOutput({ amount: out.amount, script: ccc.bytesFrom(out.script) });
+  }
+  requireThat(total === fee, "fee mismatch");
+  tx.addOutput({
+    amount: 0n,
+    script: ccc.bytesFrom(commitmentScript(ref, payment)),
+  });
+  return ccc.hexFrom(tx.toPSBT());
+}
+export function assertSignedPsbt(unsigned: ccc.Hex, signed: ccc.Hex) {
+  const before = Transaction.fromPSBT(ccc.bytesFrom(unsigned), options);
+  const after = Transaction.fromPSBT(ccc.bytesFrom(signed), options);
+  requireThat(
+    ccc.hexFrom(before.unsignedTx) === ccc.hexFrom(after.unsignedTx),
+    "wallet changed payment",
+  );
+  if (!after.isFinal) after.finalize();
+  return parseBitcoin(ccc.hexFrom(after.extract()));
 }
