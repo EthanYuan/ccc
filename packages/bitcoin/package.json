@@ -1,0 +1,33 @@
+{
+  "name": "@ckb-ccc/bitcoin",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.mjs"
+  },
+  "peerDependencies": {
+    "@ckb-ccc/core": "^1.24.0"
+  },
+  "dependencies": {
+    "@scure/btc-signer": "2.4.1",
+    "@noble/hashes": "2.5.0",
+    "@noble/curves": "2.5.0"
+  },
+  "devDependencies": {
+    "@ckb-ccc/core": "1.24.0",
+    "typescript": "5.9.3",
+    "prettier": "3.6.2"
+  }
+}
