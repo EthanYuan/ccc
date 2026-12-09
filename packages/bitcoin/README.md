@@ -2,9 +2,9 @@
 
 Use this ESM package with @ckb-ccc/core in Node or a browser. Build with `npm ci --prefix . --ignore-scripts && npm test --prefix .` from this directory. No RPC is needed for the fixtures.
 
-- Check all three commitment purposes against the Rust vectors. Changing the creation header changes the digest. The package manifests and lockfiles introduce the optional Bitcoin package.
-- Read display-order transaction IDs and witness-stripped bytes. Reject 64-byte ambiguity, duplicate markers and mismatched payment outputs.
-- Verify the previous output and the SIGHASH_ALL signature. Reject a changed payment amount, wrong key or missing witness.
-- Preserve the requested output order and exact fee. Check the previous amounts, reject duplicate inputs and detect wallet changes.
-- Check the instance, height, position and depth against a live CKB dependency. The contract still verifies inclusion.
-- Align query depths and discard the complete proof group when the live client rotates. Exercise the retry with two transactions.
+- `parseBitcoin` returns display-order txids, inputs, outputs and witness-stripped bytes. `checkPayer` checks the previous output and optionally verifies a native P2WPKH SIGHASH_ALL signature.
+- `commitmentScript`, `buildPsbt` and `assertSignedPsbt` bind a cell reference and protect the exact output order. Keep signing and broadcasting in the caller.
+- `readCoinbase` and `scanCommitments` use a caller-supplied canonical block source. The scan range includes both endpoints. Unavailable blocks are errors.
+- `fetchProofGroup` accepts queries in witness order, aligns minimum depths, resolves the pinned type and returns one live dependency. Discard a rotated group and try again. The contract must verify each proof, transaction and application rule before releasing funds.
+
+See test/bitcoin.mjs for executable fixtures, including all three BTCC purposes and a chain reorganization.

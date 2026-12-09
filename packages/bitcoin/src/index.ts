@@ -329,3 +329,55 @@ export async function fetchProofGroup(
   }
   throw Error("SPV client rotated during group lookup");
 }
+
+export interface BitcoinBlocks {
+  block(
+    height: number,
+  ): Promise<{ hash: string; transactions: readonly ccc.Hex[] }>;
+  hash(height: number): Promise<string>;
+}
+async function canonical(source: BitcoinBlocks, height: number) {
+  const block = await source.block(index(height));
+  requireThat(
+    /^[a-f0-9]{64}$/.test(block.hash) && block.transactions.length,
+    "invalid block",
+  );
+  requireThat((await source.hash(height)) === block.hash, "Bitcoin reorg");
+  return block;
+}
+export async function readCoinbase(source: BitcoinBlocks, height: number) {
+  const block = await canonical(source, height);
+  const tx = parseBitcoin(block.transactions[0]!);
+  requireThat(
+    tx.inputs.length === 1 &&
+      tx.inputs[0]!.txid === "0".repeat(64) &&
+      tx.inputs[0]!.vout === 0xffffffff,
+    "not a coinbase",
+  );
+  return { ...tx, height, index: 0, blockHash: block.hash };
+}
+
+/** Descending inclusive scan. Fail on missing blocks or a changed chain tip. */
+export async function scanCommitments(
+  source: BitcoinBlocks,
+  first: number,
+  last: number,
+  ref: Reference,
+  payment?: Payment,
+) {
+  requireThat(index(first) <= index(last), "invalid block range");
+  const expected = commitmentScript(ref, payment);
+  const tip = await source.hash(last);
+  const matches = [];
+  for (let height = last; height >= first; height--) {
+    const block = await canonical(source, height);
+    for (const [position, raw] of block.transactions.entries()) {
+      const tx = parseBitcoin(raw);
+      if (!tx.outputs.some((o) => o.script === expected)) continue;
+      if (payment) checkCommitment(tx, ref, payment);
+      matches.push({ ...tx, height, index: position, blockHash: block.hash });
+    }
+  }
+  requireThat(tip === (await source.hash(last)), "Bitcoin reorg");
+  return matches;
+}

@@ -241,3 +241,52 @@ test("group queries align the tip and retry every proof on rotation", async () =
     ]),
   );
 });
+test("block reader checks the coinbase, locates all marked transactions and rejects reorgs", async () => {
+  const { readCoinbase, scanCommitments } = await import("../dist/index.js");
+  const coinbase = h(readFileSync("./test/vectors/genesis.hex", "utf8").trim());
+  const block = {
+    hash: "ab".repeat(32),
+    transactions: [coinbase, h(a.signed_tx_hex)],
+  };
+  const source = { block: async () => block, hash: async () => block.hash };
+  const found = await readCoinbase(source, 0);
+  assert.equal(found.index, 0);
+  assert.equal(found.txid, parseBitcoin(coinbase).txid);
+  const matches = await scanCommitments(source, 2, 3, cell, purpose);
+  assert.deepEqual(
+    matches.map((m) => [m.height, m.index]),
+    [
+      [3, 1],
+      [2, 1],
+    ],
+  );
+  await assert.rejects(
+    readCoinbase({ ...source, hash: async () => "00".repeat(32) }, 0),
+    /reorg/,
+  );
+  await assert.rejects(
+    readCoinbase(
+      {
+        ...source,
+        block: async () => ({ ...block, transactions: [h(a.signed_tx_hex)] }),
+      },
+      0,
+    ),
+    /coinbase/,
+  );
+  await assert.rejects(scanCommitments(source, 3, 2, cell), /range/);
+});
+test("read a mined Testnet4 coinbase with a nonstandard signed version", async () => {
+  const coin = JSON.parse(readFileSync("./test/vectors/testnet4-165526.json"));
+  const { readCoinbase } = await import("../dist/index.js");
+  const source = {
+    hash: async () => coin.block,
+    block: async () => ({ hash: coin.block, transactions: [h(coin.raw)] }),
+  };
+  const seen = await readCoinbase(source, coin.height);
+  assert.equal(seen.txid, coin.txid);
+  assert.equal(parseBitcoin(seen.stripped).txid, coin.txid);
+  assert.equal(seen.stripped.slice(2, 10), coin.raw.slice(0, 8));
+  assert.equal(seen.inputs[0].vout, 0xffffffff);
+  assert.throws(() => parseBitcoin(h(coin.raw.slice(0, -2))));
+});
