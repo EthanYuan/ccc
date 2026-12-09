@@ -1,5 +1,6 @@
 import { ccc } from "@ckb-ccc/core";
 import { Transaction } from "@scure/btc-signer";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 export type Reference = { outPoint: ccc.OutPointLike; blockHash: ccc.Hex };
 export type Payment = { vout: number; recipient?: ccc.ScriptLike };
@@ -84,4 +85,47 @@ export function checkCommitment(tx: Parsed, ref: Reference, payment?: Payment) {
     marked.some((o) => o.script === commitmentScript(ref, payment)),
     "commitment mismatch",
   );
+}
+/** Bind the outpoint to a native SegWit key. For signed recipients, verify the entire SIGHASH_ALL message. */
+export function checkPayer(
+  tx: Parsed,
+  vin: number,
+  previous: ccc.Hex,
+  pkh: ccc.Hex,
+  authorize: boolean,
+) {
+  const input = tx.inputs[index(vin)],
+    prev = parseBitcoin(previous);
+  requireThat(input && input.txid === prev.txid, "previous txid mismatch");
+  const spent = prev.outputs[input.vout];
+  requireThat(
+    pkh.length === 42 && spent && spent.script === "0x0014" + pkh.slice(2),
+    "wrong P2WPKH input",
+  );
+  if (!authorize) return undefined;
+  const [sig, key] = input.witness;
+  requireThat(
+    input.witness.length === 2 &&
+      sig &&
+      key &&
+      sig.at(-1) === 1 &&
+      key.length === 33 &&
+      ccc.hexFrom(ccc.btcEcdsaPublicKeyHash(key)) === pkh,
+    "invalid authorization key or signature type",
+  );
+  const t = Transaction.fromRaw(ccc.bytesFrom(tx.stripped), options);
+  const msg = t.preimageWitnessV0(
+    vin,
+    ccc.bytesConcat("0x76a914", pkh, "0x88ac"),
+    1,
+    spent.amount,
+  );
+  requireThat(
+    secp256k1.verify(sig.slice(0, -1), msg, key, {
+      format: "der",
+      prehash: false,
+    }),
+    "invalid SIGHASH_ALL",
+  );
+  return { pubkey: ccc.hexFrom(key), signature: ccc.hexFrom(sig) };
 }

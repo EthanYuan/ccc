@@ -4,3 +4,4 @@ Use this ESM package with @ckb-ccc/core in Node or a browser. Build with `npm ci
 
 - Check all three commitment purposes against the Rust vectors. Changing the creation header changes the digest. The package manifests and lockfiles introduce the optional Bitcoin package.
 - Read display-order transaction IDs and witness-stripped bytes. Reject 64-byte ambiguity, duplicate markers and mismatched payment outputs.
+- Verify the previous output and the SIGHASH_ALL signature. Reject a changed payment amount, wrong key or missing witness.
