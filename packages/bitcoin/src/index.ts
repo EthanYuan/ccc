@@ -1,4 +1,4 @@
-import { ccc } from "@ckb-ccc/core";
+import { ccc, mol } from "@ckb-ccc/core";
 import { Transaction } from "@scure/btc-signer";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
@@ -192,4 +192,102 @@ export function assertSignedPsbt(unsigned: ccc.Hex, signed: ccc.Hex) {
   );
   if (!after.isFinal) after.finalize();
   return parseBitcoin(ccc.hexFrom(after.extract()));
+}
+
+export function decodeClient(raw: ccc.Hex) {
+  const b = ccc.bytesFrom(raw);
+  requireThat(b.length === 113, "invalid SPV Client");
+  const first = mol.Uint32.decode(b.slice(33, 37)),
+    height = mol.Uint32.decode(b.slice(37, 41));
+  requireThat(first <= height, "invalid SPV range");
+  return {
+    id: b[0]!,
+    hash: ccc.hexFrom(b.slice(1, 33).reverse()).slice(2),
+    first,
+    height,
+  };
+}
+export const proofCodec = mol.table({
+  index: mol.Uint32,
+  height: mol.Uint32,
+  transactionProof: mol.Bytes,
+  headers: mol.vector(mol.array(mol.Byte, 72)),
+});
+export type ProofQuery = {
+  txid: string;
+  height: number;
+  index: number;
+  depth: number;
+};
+export type ProofService = (q: ProofQuery) => Promise<{
+  spv_client: { tx_hash: ccc.Hex; index: string };
+  proof: ccc.Hex;
+}>;
+export function proofRpc(
+  url: string,
+  send: typeof fetch = fetch,
+): ProofService {
+  return async (q) => {
+    const response = await send(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getTxProof",
+        params: [q.txid, q.index, q.depth],
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
+    });
+    requireThat(response.ok, "proof HTTP failure");
+    const r = await response.json();
+    requireThat(r?.id === 1 && !r.error && r.result, "proof RPC failure");
+    return r.result;
+  };
+}
+/** Resolve a live dependency and check instance, range and proof position. The lock verifies inclusion. */
+export async function fetchProof(
+  ckb: Pick<ccc.Client, "getCellLiveNoCache">,
+  service: ProofService,
+  instance: ccc.Hex,
+  q: ProofQuery,
+) {
+  hash(instance);
+  index(q.index);
+  index(q.height);
+  index(q.depth);
+  index(q.height + q.depth);
+  requireThat(/^[0-9a-f]{64}$/.test(q.txid), "invalid txid");
+  for (let i = 0; i < 3; i++) {
+    const r = await service(q),
+      p = proofCodec.decode(r.proof);
+    requireThat(
+      p.index === q.index &&
+        p.height === q.height &&
+        ccc.bytesFrom(p.transactionProof).length > 0,
+      "proof position mismatch",
+    );
+    const outPoint = ccc.OutPoint.from({
+      txHash: r.spv_client.tx_hash,
+      index: r.spv_client.index,
+    });
+    const cell = await ckb.getCellLiveNoCache(outPoint, true, true);
+    if (!cell) continue;
+    requireThat(
+      cell.cellOutput.type?.hash() === instance,
+      "wrong SPV instance",
+    );
+    const client = decodeClient(cell.outputData);
+    requireThat(
+      client.first <= q.height && client.height >= q.height + q.depth,
+      "insufficient depth",
+    );
+    return {
+      proof: r.proof,
+      client,
+      dep: ccc.CellDep.from({ outPoint, depType: "code" }),
+    };
+  }
+  throw Error("SPV client rotated");
 }

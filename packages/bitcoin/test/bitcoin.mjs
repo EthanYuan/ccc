@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { ccc } from "@ckb-ccc/core";
+import { ccc, mol } from "@ckb-ccc/core";
 import { Transaction } from "@scure/btc-signer";
 import {
   commitment,
@@ -9,6 +9,9 @@ import {
   parseBitcoin,
   checkCommitment,
   checkPayer,
+  fetchProof,
+  proofCodec,
+  decodeClient,
 } from "../dist/index.js";
 const fixture = JSON.parse(
   readFileSync("./test/vectors/cell-commitment-v0.json"),
@@ -108,6 +111,50 @@ test("section 4 txid, witness stripping and BIP143 authorization", () => {
       purpose,
     ),
   );
+});
+test("section 4 rotated client, wrong height, wrong type, depth and missing proof", async () => {
+  const type = ccc.Script.from({
+    codeHash: h("33".repeat(32)),
+    hashType: "type",
+    args: "0x",
+  });
+  const point = { tx_hash: cell.outPoint.txHash, index: "0x1" };
+  const data = new Uint8Array(113);
+  data[37] = 21;
+  const raw = ccc.hexFrom(
+    proofCodec.encode({
+      index: 1,
+      height: 19,
+      transactionProof: "0x01",
+      headers: [],
+    }),
+  );
+  const request = { txid: tx.txid, height: 19, index: 1, depth: 2 };
+  const service = async () => ({ spv_client: point, proof: raw });
+  let calls = 0;
+  const ckb = {
+    getCellLiveNoCache: async () =>
+      ++calls === 1
+        ? undefined
+        : { cellOutput: { type }, outputData: ccc.hexFrom(data) },
+  };
+  const proof = await fetchProof(ckb, service, type.hash(), request);
+  assert.equal(proof.proof, raw);
+  assert.equal(calls, 2);
+  for (const change of [{ index: 2 }, { height: 18 }, { depth: 3 }])
+    await assert.rejects(
+      fetchProof(ckb, service, type.hash(), { ...request, ...change }),
+    );
+  await assert.rejects(fetchProof(ckb, service, h("11".repeat(32)), request));
+  await assert.rejects(
+    fetchProof(
+      ckb,
+      async () => ({ spv_client: point, proof: "0x" }),
+      type.hash(),
+      request,
+    ),
+  );
+  assert.throws(() => decodeClient("0x00"));
 });
 test("section 5 known and unknown Bitcoin funding inputs", () => {
   const wrong = h(
