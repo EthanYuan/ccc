@@ -291,3 +291,41 @@ export async function fetchProof(
   }
   throw Error("SPV client rotated");
 }
+
+/** Align all requested depths to one tip. A rotation invalidates the entire set.
+ * The consumer still authenticates each txid and proof inside its contract. */
+export async function fetchProofGroup(
+  ckb: Pick<ccc.Client, "getCellLiveNoCache">,
+  service: ProofService,
+  instance: ccc.Hex,
+  queries: readonly ProofQuery[],
+) {
+  requireThat(queries.length > 0, "empty proof group");
+  const tip = queries.reduce(
+    (t, q) => Math.max(t, index(index(q.height) + index(q.depth))),
+    0,
+  );
+  const aligned = queries.map((q) => ({ ...q, depth: tip - q.height }));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await Promise.all(
+      aligned.map((q) => fetchProof(ckb, service, instance, q)),
+    );
+    const { client, dep } = result[0]!;
+    if (result.some((p) => !p.dep.outPoint.eq(dep.outPoint))) continue;
+    const live = await ckb.getCellLiveNoCache(dep.outPoint, true, true);
+    if (!live) continue;
+    requireThat(
+      live.cellOutput.type?.hash() === instance,
+      "wrong SPV instance",
+    );
+    const current = decodeClient(live.outputData);
+    requireThat(
+      current.height === client.height &&
+        current.hash === client.hash &&
+        current.first === client.first,
+      "inconsistent client",
+    );
+    return { dep, client, proofs: result.map((p) => p.proof) };
+  }
+  throw Error("SPV client rotated during group lookup");
+}

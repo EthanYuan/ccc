@@ -179,3 +179,65 @@ test("section 5 known and unknown Bitcoin funding inputs", () => {
     checkPayer(tx, 0, input.previousTx, h("00".repeat(20)), false),
   );
 });
+test("group queries align the tip and retry every proof on rotation", async () => {
+  const { fetchProofGroup } = await import("../dist/index.js");
+  const type = ccc.Script.from({
+    codeHash: h("33".repeat(32)),
+    hashType: "type",
+    args: "0x",
+  });
+  const data = new Uint8Array(113);
+  data[37] = 30;
+  const client = {
+    getCellLiveNoCache: async () => ({
+      cellOutput: { type },
+      outputData: ccc.hexFrom(data),
+    }),
+  };
+  const queries = [
+    { txid: tx.txid, height: 10, index: 1, depth: 0 },
+    { txid: tx.txid, height: 25, index: 0, depth: 5 },
+  ];
+  const calls = [];
+  const service = async (q) => {
+    calls.push(q);
+    return {
+      spv_client: {
+        tx_hash: cell.outPoint.txHash,
+        index: calls.length === 1 ? "0x1" : "0x2",
+      },
+      proof: ccc.hexFrom(
+        proofCodec.encode({ ...q, transactionProof: "0x01", headers: [] }),
+      ),
+    };
+  };
+  const group = await fetchProofGroup(client, service, type.hash(), queries);
+  assert.equal(group.proofs.length, 2);
+  assert.equal(group.dep.outPoint.index, 2n);
+  assert.deepEqual(
+    calls.map((q) => q.depth),
+    [20, 5, 20, 5],
+  );
+  await assert.rejects(fetchProofGroup(client, service, type.hash(), []));
+  let i = 0;
+  await assert.rejects(
+    fetchProofGroup(
+      client,
+      async (q) => ({
+        ...(await service(q)),
+        spv_client: {
+          tx_hash: cell.outPoint.txHash,
+          index: ++i % 2 ? "0x1" : "0x2",
+        },
+      }),
+      type.hash(),
+      queries,
+    ),
+    /rotated/,
+  );
+  await assert.rejects(
+    fetchProofGroup(client, service, type.hash(), [
+      { ...queries[0], height: 0xffffffff, depth: 1 },
+    ]),
+  );
+});

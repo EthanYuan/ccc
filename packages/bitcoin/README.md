@@ -7,3 +7,4 @@ Use this ESM package with @ckb-ccc/core in Node or a browser. Build with `npm ci
 - Verify the previous output and the SIGHASH_ALL signature. Reject a changed payment amount, wrong key or missing witness.
 - Preserve the requested output order and exact fee. Check the previous amounts, reject duplicate inputs and detect wallet changes.
 - Check the instance, height, position and depth against a live CKB dependency. The contract still verifies inclusion.
+- Align query depths and discard the complete proof group when the live client rotates. Exercise the retry with two transactions.
