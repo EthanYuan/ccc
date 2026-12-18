@@ -3,7 +3,8 @@ import { Transaction } from "@scure/btc-signer";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 export type Reference = { outPoint: ccc.OutPointLike; blockHash: ccc.Hex };
-export type Payment = { vout: number; recipient?: ccc.ScriptLike };
+export type CellSuffix = { index: number; hash?: ccc.Hex };
+export type OutputRule = { unique: true; otherOutput?: number };
 export type Output = { script: ccc.Hex; amount: bigint };
 export type Funding = { previousTx: ccc.Hex; vout: number; sequence?: number };
 const marker = "0x6a2442544343";
@@ -23,26 +24,40 @@ function hash(s: ccc.Hex) {
   return ccc.bytesFrom(s);
 }
 
-/** The seal omits the output index. A payment may additionally bind a full CKB script. */
-export function commitment(ref: Reference, payment?: Payment): ccc.Hex {
+const domain = ccc.bytesFrom("ckb-btc/commit/v0", "utf8");
+
+/** Application-defined binary context and payload. No cell required. */
+export function commitment(name: Uint8Array, payload: Uint8Array): ccc.Hex {
+  requireThat(
+    name instanceof Uint8Array && name.length > 0 && name.length <= 65535,
+    "invalid commitment context",
+  );
+  requireThat(payload instanceof Uint8Array, "invalid commitment payload");
+  return ccc.hashCkb(
+    ccc.bytesConcat(domain, [0], ccc.numToBytes(name.length, 2), name, payload),
+  );
+}
+
+/** Compact contexts 01–03. Callers assign meaning to the index and hash. */
+export function cellCommitment(ref: Reference, suffix?: CellSuffix): ccc.Hex {
   const p = ccc.OutPoint.from(ref.outPoint);
   index(Number(p.index));
   hash(p.txHash);
-  const payload = payment
-    ? ccc.bytesConcat(
-        [payment.recipient ? 3 : 2],
-        p.toBytes(),
-        hash(ref.blockHash),
-        ccc.numToBytes(index(payment.vout), 4),
-        payment.recipient ? ccc.Script.from(payment.recipient).hash() : [],
-      )
-    : ccc.bytesConcat([1], p.toBytes(), hash(ref.blockHash));
+  const tag = suffix === undefined ? 1 : suffix.hash === undefined ? 2 : 3;
   return ccc.hashCkb(
-    ccc.bytesConcat(ccc.bytesFrom("ckb-btc/commit/v0", "utf8"), payload),
+    ccc.bytesConcat(
+      domain,
+      [tag],
+      p.toBytes(),
+      hash(ref.blockHash),
+      suffix === undefined ? [] : ccc.numToBytes(index(suffix.index), 4),
+      suffix?.hash === undefined ? [] : hash(suffix.hash),
+    ),
   );
 }
-export function commitmentScript(ref: Reference, payment?: Payment): ccc.Hex {
-  return ccc.hexFrom(ccc.bytesConcat(marker, commitment(ref, payment)));
+
+export function commitmentScript(digest: ccc.Hex): ccc.Hex {
+  return ccc.hexFrom(ccc.bytesConcat(marker, hash(digest)));
 }
 const options = { allowUnknownOutputs: true, allowUnknownInputs: true };
 export function parseBitcoin(raw: ccc.Hex) {
@@ -74,17 +89,28 @@ export function parseBitcoin(raw: ccc.Hex) {
   return { txid: tx.id, stripped: ccc.hexFrom(stripped), inputs, outputs };
 }
 export type Parsed = ReturnType<typeof parseBitcoin>;
-export function checkCommitment(tx: Parsed, ref: Reference, payment?: Payment) {
+export function checkCommitment(
+  tx: Parsed,
+  digest: ccc.Hex,
+  rule?: OutputRule,
+) {
   const marked = tx.outputs.filter((o) => o.script.startsWith(marker));
+  if (rule) {
+    requireThat(
+      rule.unique === true && marked.length === 1,
+      "ambiguous commitment",
+    );
+    if (rule.otherOutput !== undefined) {
+      const other = tx.outputs[index(rule.otherOutput)];
+      requireThat(
+        other && !other.script.startsWith(marker),
+        "invalid referenced output",
+      );
+    }
+  }
+  const expected = commitmentScript(digest);
   requireThat(
-    !payment ||
-      (marked.length === 1 &&
-        tx.outputs[payment.vout] &&
-        !tx.outputs[payment.vout]!.script.startsWith(marker)),
-    "ambiguous payment",
-  );
-  requireThat(
-    marked.some((o) => o.script === commitmentScript(ref, payment)),
+    marked.some((o) => o.script === expected),
     "commitment mismatch",
   );
 }
@@ -133,8 +159,8 @@ export function checkPayer(
 }
 /** The wallet chooses spendable inputs. Output order and exact fee are part of the request. */
 export function buildPsbt(
-  ref: Reference,
-  payment: Payment | undefined,
+  digest: ccc.Hex,
+  rule: OutputRule | undefined,
   inputs: Funding[],
   outputs: Output[],
   fee: bigint,
@@ -165,13 +191,17 @@ export function buildPsbt(
       ...(witness ? { witnessUtxo: { amount: out.amount, script } } : {}),
     });
   }
-  if (payment)
-    requireThat(outputs[index(payment.vout)], "missing payment output");
+  if (rule)
+    requireThat(
+      rule.unique === true &&
+        (rule.otherOutput === undefined || outputs[index(rule.otherOutput)]),
+      "invalid output rule",
+    );
   for (const out of outputs) {
     requireThat(
       out.amount >= 0n &&
-        (!payment || !ccc.hexFrom(out.script).startsWith(marker)),
-      "invalid or marked payment output",
+        (!rule || !ccc.hexFrom(out.script).startsWith(marker)),
+      "invalid or marked output",
     );
     total -= out.amount;
     tx.addOutput({ amount: out.amount, script: ccc.bytesFrom(out.script) });
@@ -179,7 +209,7 @@ export function buildPsbt(
   requireThat(total === fee, "fee mismatch");
   tx.addOutput({
     amount: 0n,
-    script: ccc.bytesFrom(commitmentScript(ref, payment)),
+    script: ccc.bytesFrom(commitmentScript(digest)),
   });
   return ccc.hexFrom(tx.toPSBT());
 }
@@ -188,7 +218,7 @@ export function assertSignedPsbt(unsigned: ccc.Hex, signed: ccc.Hex) {
   const after = Transaction.fromPSBT(ccc.bytesFrom(signed), options);
   requireThat(
     ccc.hexFrom(before.unsignedTx) === ccc.hexFrom(after.unsignedTx),
-    "wallet changed payment",
+    "wallet changed transaction",
   );
   if (!after.isFinal) after.finalize();
   return parseBitcoin(ccc.hexFrom(after.extract()));
@@ -328,4 +358,67 @@ export async function fetchProofGroup(
     return { dep, client, proofs: result.map((p) => p.proof) };
   }
   throw Error("SPV client rotated during group lookup");
+}
+
+export interface BitcoinBlocks {
+  block(
+    height: number,
+  ): Promise<{ hash: string; transactions: readonly ccc.Hex[] }>;
+  hash(height: number): Promise<string>;
+}
+async function canonical(source: BitcoinBlocks, height: number) {
+  const block = await source.block(index(height));
+  requireThat(
+    /^[a-f0-9]{64}$/.test(block.hash) && block.transactions.length,
+    "invalid block",
+  );
+  requireThat((await source.hash(height)) === block.hash, "Bitcoin reorg");
+  return block;
+}
+export async function readCoinbase(source: BitcoinBlocks, height: number) {
+  const block = await canonical(source, height);
+  const tx = parseBitcoin(block.transactions[0]!);
+  requireThat(
+    tx.inputs.length === 1 &&
+      tx.inputs[0]!.txid === "0".repeat(64) &&
+      tx.inputs[0]!.vout === 0xffffffff,
+    "not a coinbase",
+  );
+  return { ...tx, height, index: 0, blockHash: block.hash };
+}
+
+/** Descending inclusive scan. Fail on missing blocks or a changed chain tip. */
+export async function scanCommitments(
+  source: BitcoinBlocks,
+  first: number,
+  last: number,
+  digest: ccc.Hex,
+  rule?: OutputRule,
+) {
+  requireThat(index(first) <= index(last), "invalid block range");
+  if (rule) {
+    requireThat(rule.unique === true, "invalid output rule");
+    if (rule.otherOutput !== undefined) index(rule.otherOutput);
+  }
+  const expected = commitmentScript(digest);
+  const tip = await source.hash(last);
+  const matches = [];
+  for (let height = last; height >= first; height--) {
+    const block = await canonical(source, height);
+    for (const [position, raw] of block.transactions.entries()) {
+      const tx = parseBitcoin(raw);
+      if (!tx.outputs.some((o) => o.script === expected)) continue;
+      if (rule) {
+        if (tx.outputs.filter((o) => o.script.startsWith(marker)).length !== 1)
+          continue;
+        if (rule.otherOutput !== undefined) {
+          const other = tx.outputs[index(rule.otherOutput)];
+          if (!other || other.script.startsWith(marker)) continue;
+        }
+      }
+      matches.push({ ...tx, height, index: position, blockHash: block.hash });
+    }
+  }
+  requireThat(tip === (await source.hash(last)), "Bitcoin reorg");
+  return matches;
 }

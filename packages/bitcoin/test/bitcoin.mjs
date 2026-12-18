@@ -5,6 +5,8 @@ import { ccc, mol } from "@ckb-ccc/core";
 import { Transaction } from "@scure/btc-signer";
 import {
   commitment,
+  cellCommitment,
+  commitmentScript,
   buildPsbt,
   parseBitcoin,
   checkCommitment,
@@ -23,10 +25,12 @@ const cell = {
   outPoint: { txHash: h(c.tx_hash_hex), index: c.output_index },
   blockHash: h(c.creation_block_hash_hex),
 };
-const purpose = {
-  vout: 1,
-  recipient: ccc.Script.fromBytes(h(c.recipient_script_molecule_hex)),
+const suffix = {
+  index: 1,
+  hash: ccc.Script.fromBytes(h(c.recipient_script_molecule_hex)).hash(),
 };
+const digest = cellCommitment(cell, suffix);
+const rule = { unique: true, otherOutput: 1 };
 const input = { previousTx: h(a.previous_tx_stripped_hex), vout: 0 };
 const outputs = [
   { script: h("0014" + a.payer_pkh_hex), amount: 4500n },
@@ -34,32 +38,32 @@ const outputs = [
 ];
 const tx = parseBitcoin(h(a.signed_tx_hex));
 test("section 5 all three digests match Rust and bind the creation header", () => {
-  for (const [i, p] of [undefined, { vout: 1 }, purpose].entries()) {
+  for (const [i, p] of [undefined, { index: 1 }, suffix].entries()) {
     const expected = h(fixture.cases[i].commit_hex);
-    assert.equal(commitment(cell, p), expected);
+    assert.equal(cellCommitment(cell, p), expected);
     assert.notEqual(
-      commitment({ ...cell, blockHash: h("00".repeat(32)) }, p),
+      cellCommitment({ ...cell, blockHash: h("00".repeat(32)) }, p),
       expected,
     );
   }
-  assert.throws(() => commitment(cell, { vout: -1 }));
-  assert.throws(() => commitment({ ...cell, blockHash: "0x03" }));
+  assert.throws(() => cellCommitment(cell, { index: -1 }));
+  assert.throws(() => cellCommitment({ ...cell, blockHash: "0x03" }));
 });
 test("section 5 exact unsigned PSBT, full previous output, checked amount", () => {
-  const psbt = buildPsbt(cell, purpose, [input], outputs, 500n);
+  const psbt = buildPsbt(digest, rule, [input], outputs, 500n);
   const result = Transaction.fromPSBT(ccc.bytesFrom(psbt), {
     allowUnknownOutputs: true,
   });
   assert.equal(ccc.hexFrom(result.unsignedTx), h(a.stripped_tx_hex));
   assert.equal(result.getInput(0).witnessUtxo.amount, 205000n);
-  assert.throws(() => buildPsbt(cell, purpose, [input], outputs, 499n));
+  assert.throws(() => buildPsbt(digest, rule, [input], outputs, 499n));
   assert.throws(() =>
-    buildPsbt(cell, purpose, [input, input], outputs, 205500n),
+    buildPsbt(digest, rule, [input, input], outputs, 205500n),
   );
   assert.throws(() =>
     buildPsbt(
-      cell,
-      purpose,
+      digest,
+      rule,
       [input],
       [
         outputs[0],
@@ -68,7 +72,9 @@ test("section 5 exact unsigned PSBT, full previous output, checked amount", () =
       500n,
     ),
   );
-  assert.throws(() => buildPsbt(cell, { vout: 3 }, [input], outputs, 500n));
+  assert.throws(() =>
+    buildPsbt(digest, { unique: true, otherOutput: 3 }, [input], outputs, 500n),
+  );
 });
 test("section 4 txid, witness stripping and BIP143 authorization", () => {
   assert.equal(tx.txid, a.txid_display_hex);
@@ -99,16 +105,18 @@ test("section 4 txid, witness stripping and BIP143 authorization", () => {
   assert.throws(() =>
     checkPayer(damaged, 0, input.previousTx, h(a.payer_pkh_hex), true),
   );
-  checkCommitment(tx, cell, purpose);
-  assert.throws(() => checkCommitment(tx, cell, { vout: 0 }));
+  checkCommitment(tx, digest, rule);
+  assert.throws(() =>
+    checkCommitment(tx, cellCommitment(cell, { index: 0 }), rule),
+  );
   assert.throws(() =>
     checkCommitment(
       {
         ...tx,
         outputs: [...tx.outputs, { script: "0x6a2442544343", amount: 0n }],
       },
-      cell,
-      purpose,
+      digest,
+      rule,
     ),
   );
 });
@@ -163,8 +171,8 @@ test("section 5 known and unknown Bitcoin funding inputs", () => {
   assert.throws(() => checkPayer(tx, 0, wrong, h(a.payer_pkh_hex), false));
   assert.throws(() =>
     buildPsbt(
-      cell,
-      purpose,
+      digest,
+      rule,
       [input, input],
       [outputs[0], { ...outputs[1], amount: 405000n }],
       500n,
@@ -240,4 +248,88 @@ test("group queries align the tip and retry every proof on rotation", async () =
       { ...queries[0], height: 0xffffffff, depth: 1 },
     ]),
   );
+});
+test("block reader checks the coinbase, locates all marked transactions and rejects reorgs", async () => {
+  const { readCoinbase, scanCommitments } = await import("../dist/index.js");
+  const coinbase = h(readFileSync("./test/vectors/genesis.hex", "utf8").trim());
+  const block = {
+    hash: "ab".repeat(32),
+    transactions: [coinbase, h(a.signed_tx_hex)],
+  };
+  const source = { block: async () => block, hash: async () => block.hash };
+  const found = await readCoinbase(source, 0);
+  assert.equal(found.index, 0);
+  assert.equal(found.txid, parseBitcoin(coinbase).txid);
+  const matches = await scanCommitments(source, 2, 3, digest, rule);
+  assert.deepEqual(
+    matches.map((m) => [m.height, m.index]),
+    [
+      [3, 1],
+      [2, 1],
+    ],
+  );
+  await assert.rejects(
+    readCoinbase({ ...source, hash: async () => "00".repeat(32) }, 0),
+    /reorg/,
+  );
+  await assert.rejects(
+    readCoinbase(
+      {
+        ...source,
+        block: async () => ({ ...block, transactions: [h(a.signed_tx_hex)] }),
+      },
+      0,
+    ),
+    /coinbase/,
+  );
+  await assert.rejects(scanCommitments(source, 3, 2, digest), /range/);
+});
+test("read a mined Testnet4 coinbase with a nonstandard signed version", async () => {
+  const coin = JSON.parse(readFileSync("./test/vectors/testnet4-165526.json"));
+  const { readCoinbase } = await import("../dist/index.js");
+  const source = {
+    hash: async () => coin.block,
+    block: async () => ({ hash: coin.block, transactions: [h(coin.raw)] }),
+  };
+  const seen = await readCoinbase(source, coin.height);
+  assert.equal(seen.txid, coin.txid);
+  assert.equal(parseBitcoin(seen.stripped).txid, coin.txid);
+  assert.equal(seen.stripped.slice(2, 10), coin.raw.slice(0, 8));
+  assert.equal(seen.inputs[0].vout, 0xffffffff);
+  assert.throws(() => parseBitcoin(h(coin.raw.slice(0, -2))));
+});
+
+test("BTCC commits to arbitrary bytes without a cell or a registered purpose", async () => {
+  const bytes = (s) => new TextEncoder().encode(s);
+  const d = commitment(bytes("org.example/log/v1"), bytes("abc"));
+  assert.equal(
+    d,
+    h("1faabfbb510a9b8e312a4b7368de23438f277aaf29e756558e4964cb5944167b"),
+  );
+  assert.notEqual(
+    commitment(bytes("a"), bytes("bc")),
+    commitment(bytes("ab"), bytes("c")),
+  );
+  for (const n of [0, 65536])
+    assert.throws(() => commitment(new Uint8Array(n), bytes("")));
+  assert.equal(commitment(new Uint8Array(65535), bytes("")).length, 66);
+  const raw = Transaction.fromPSBT(
+    ccc.bytesFrom(buildPsbt(d, undefined, [input], outputs, 500n)),
+    { allowUnknownOutputs: true },
+  ).unsignedTx;
+  const t = parseBitcoin(ccc.hexFrom(raw));
+  checkCommitment(t, d);
+  assert.equal(t.outputs[2].script, commitmentScript(d));
+  const multiple = { ...t, outputs: [...t.outputs, t.outputs[2]] };
+  checkCommitment(multiple, d);
+  assert.throws(() => checkCommitment(multiple, d, { unique: true }));
+  const { scanCommitments } = await import("../dist/index.js");
+  const source = {
+    hash: async () => "ef".repeat(32),
+    block: async () => ({
+      hash: "ef".repeat(32),
+      transactions: [ccc.hexFrom(raw)],
+    }),
+  };
+  assert.equal((await scanCommitments(source, 0, 0, d)).length, 1);
 });
